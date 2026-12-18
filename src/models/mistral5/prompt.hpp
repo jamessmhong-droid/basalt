@@ -33,7 +33,7 @@ public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kMinChunk = 512;
 
-    PromptPath(Mistral5Model& m, Session& s);
+    explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
     bool init(std::string& err);
     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
@@ -68,7 +68,6 @@ private:
     uint64_t work_bytes(int R) const;
 
     Mistral5Model& m_;
-    Session& s_;
     std::unique_ptr<Work> w_;
     std::unique_ptr<prefill::mmq::Context> mmq_;
     std::set<std::pair<int, int64_t>> loaded_;

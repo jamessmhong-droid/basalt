@@ -38,7 +38,7 @@ bool in_region(const Work& w, int64_t P, int64_t F) {
 
 }  // namespace
 
-PromptPath::PromptPath(Mistral5Model& m, Session& s) : m_(m), s_(s), w_(std::make_unique<Work>()) {}
+PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {}
 
 PromptPath::~PromptPath() {
     if (copy_) cudaStreamSynchronize(copy_);
@@ -178,7 +178,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         if (avail >= need) break;
         // lending takes slots from every layer, so the staging grows by about two slots for each one a layer gives up
         const uint64_t short_b = need - avail, ask = need + short_b / 4 + 2 * short_b / (uint64_t) NL;
-        const bool lent = round < 8 && tier->partial_lend() && tier->lend(ask);
+        const bool lent = round < 8 && tier->partial_lend() && (tier->lend(ask) || tier->lend(need));
         if (!lent && rows_ > kMinChunk) {   // narrower buffers: more chunks, each with the same copies
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,

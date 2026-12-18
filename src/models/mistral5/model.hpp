@@ -5,6 +5,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/vision.hpp"
@@ -72,6 +73,7 @@ struct MtpWeights {
 
 class TierExperts;
 class PromptPath;
+struct Work;
 
 class Mistral5Model final : public model::LoadedModel {
 public:
@@ -105,7 +107,11 @@ public:
     bool experts_off() const;
     uint64_t weight_bytes() const { return weight_bytes_; }
     ImageEncoder& encoder() const { return vis_; }
-    void set_prompt(PromptPath* p) const { prompt_ = p; }
+    model::BatchShared& batch_shared() { return batch_shared_; }
+    Work& work() { return *shared_w_; }
+    float* bt_logits() const { return bt_logits_; }
+    PromptPath* prompt() const { return prompt_.get(); }
+    int slots() const { return slots_; }
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
@@ -139,13 +145,22 @@ private:
     float* tier_rows_ = nullptr;
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;
+    bool init_shared(std::string& err);
+
     mutable ImageEncoder vis_;
-    mutable PromptPath* prompt_ = nullptr;
+    model::BatchShared batch_shared_;
+    std::unique_ptr<Work> shared_w_;
+    std::vector<void*> shared_bufs_;
+    float* bt_logits_ = nullptr;
+    std::unique_ptr<PromptPath> prompt_;
+    int slots_ = 1;
 };
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes a session takes for `context` positions beside the weights: its caches, its states and its scratch.
+uint64_t shared_bytes(const Geometry& g, int64_t context);
+uint64_t slot_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp);
 uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp);
 
 }  // namespace basalt::models::mistral5

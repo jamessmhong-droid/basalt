@@ -144,7 +144,7 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector
     return ok;
 }
 
-uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
+uint64_t shared_bytes(const Geometry& g, int64_t context) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -153,20 +153,39 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
     };
     Work w;
     lay_work(w, g, kRows, context, count);
+    count((size_t) kRows * g.n_vocab * sizeof(float));   // bt_logits_
+    return sum + PromptPath::bytes(g, context) + (448ull << 20);   // shared graphs + cuBLAS/PromptPath context
+}
+
+uint64_t slot_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
     Own o;
     const int64_t start = kv_start_positions(context);
-    lay_own(o, g, context, kv, mtp, count, [&](size_t row) { return count((size_t) start * row); });
+    constexpr size_t kVmmGran = 2ull << 20;
+    lay_own(o, g, context, kv, mtp, count, [&](size_t row) {
+        const size_t b = (size_t) start * row;
+        return count((b + kVmmGran - 1) / kVmmGran * kVmmGran);
+    });
     if (mtp) {
         Drafts d;
         lay_drafts(d, g, context, count);
     }
-    return sum + PromptPath::bytes(g, context) + (128ull << 20);   // and the graphs
+    return sum + (32ull << 20);   // per-slot graph/cache headroom
+}
+
+uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
+    return shared_bytes(g, context) + slot_bytes(g, context, kv, mtp);
 }
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
-    delete prompt_;
-    m_.set_prompt(nullptr);
+    m_.batch_shared().graphs.clear();
+    m_.batch_shared().seen.clear();
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
@@ -178,14 +197,9 @@ Session::~Session() {
 
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
-bool Session::work_init(Work& w, int R, std::string& err) {
-    bool ok = true;
-    lay_work(w, g_, R, m_.context(), [&](size_t b) { return alloc(b, ok); });
-    if (!ok) {
-        cudaGetLastError();
-        err = "out of device memory for the forward's scratch";
-    }
-    return ok;
+bool Session::settle_on(int64_t pos, cudaStream_t st, std::string& err) {
+    StreamGuard sg(*this, st);
+    return settle(pos, err);
 }
 
 bool Session::init(std::string& err) {
@@ -198,7 +212,6 @@ bool Session::init(std::string& err) {
             err = "cannot create an event";
             return false;
         }
-    if (!work_init(w_, kRows, err)) return false;
     bool ok = true;
     const auto a = [&](size_t b) { return alloc(b, ok); };
     Own o;
@@ -269,9 +282,7 @@ bool Session::init(std::string& err) {
         bool k = true;
         return alloc(bytes, k);
     });
-    prompt_ = new PromptPath(m_, *this);
-    if (!prompt_->init(err)) return false;
-    m_.set_prompt(prompt_);
+    prompt_ = m_.prompt();
     if (cudaStreamSynchronize(stream_) != cudaSuccess) {
         err = "the session's setup failed";
         return false;

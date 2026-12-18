@@ -104,6 +104,17 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     return {};
 }
 
+model::Result Session::draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
+                                   int count) {
+    for (int i = 0; i < count; ++i) {
+        Session* s = static_cast<Session*>(peers[i]);
+        if (model::Result r = s->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
+        if (s->ds_.pending > 0 && cudaStreamSynchronize(s->stream_) != cudaSuccess)
+            return {model::Status::Error, "mistral5: the drafter failed"};
+    }
+    return {};
+}
+
 model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};

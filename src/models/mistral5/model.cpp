@@ -4,6 +4,9 @@
 #include "models/mistral5/model.hpp"
 
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prompt.hpp"
+#include "models/mistral5/session_internal.hpp"
+#include "basalt/core/device_take.hpp"
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -39,12 +42,38 @@ uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t
 Mistral5Model::Mistral5Model() = default;
 
 Mistral5Model::~Mistral5Model() {
+    batch_shared_.graphs.clear();
+    batch_shared_.seen.clear();
+    prompt_.reset();
+    shared_w_.reset();
     experts_.reset();   // its thread first, then the tier it reads
     tier_.reset();
     if (tier_rows_) cudaFreeHost(tier_rows_);
+    for (void* p : shared_bufs_) cudaFree(p);
     for (void* p : dev_) cudaFree(p);
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
+}
+
+bool Mistral5Model::init_shared(std::string& err) {
+    if (shared_w_) return true;
+    const Geometry& g = pack_.geo;
+    shared_w_ = std::make_unique<Work>();
+    if (!work_layout(*shared_w_, g, kRows, ctx_, &shared_bufs_, nullptr)) {
+        err = "out of device memory for shared forward scratch";
+        return false;
+    }
+    bool ok = true;
+    bt_logits_ = (float*) core::device_take(shared_bufs_, (size_t) kRows * g.n_vocab * sizeof(float), ok);
+    if (!ok || !bt_logits_) {
+        cudaGetLastError();
+        err = "out of device memory for shared batch logits";
+        return false;
+    }
+    prompt_ = std::make_unique<PromptPath>(*this);
+    if (!prompt_->init(err)) return false;
+    batch_shared_.set_slots(slots_);
+    return true;
 }
 
 model::PeerHooks* Mistral5Model::peer() const { return tier_.get(); }
@@ -287,8 +316,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
     // a picture's buffers borrow from the tier while it is read (Session::encode_image); MISTRAL5_VISION_RESERVE=1
     // keeps the reservation beside the tier
+    const int slots = std::max(req.sessions, 1);
+    slots_ = slots;
     const char* vr = std::getenv("MISTRAL5_VISION_RESERVE");
-    const uint64_t need = session_bytes(g, want, kv_, mtp_) + ((vr && vr[0] == '1') ? vision_room : 0);
+    const uint64_t need = shared_bytes(g, want) + (uint64_t) slots * slot_bytes(g, want, kv_, mtp_) +
+                          ((vr && vr[0] == '1') ? vision_room : 0);
     reserve_mib_ = reserve.mib;
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
@@ -362,7 +394,9 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     core::PeerExperts::set_capacity(kMoePairs);
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     core::ExpertTier::Reserve res;
-    res.copies = res.homes = res.beside_homes = need;
+    res.copies = res.homes = need;
+    res.beside_homes = 0;         // sessions are already allocated before reclaim(); PromptPath borrows dynamically
+    res.modules = 128ull << 20;   // CUDA module/graph headroom before decode starts
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;
@@ -370,12 +404,16 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
 
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
+    const int n = std::max(req.sessions, 1);
+    slots_ = n;
+    if (!init_shared(err)) return {model::Status::Error, "mistral5: " + err};
+    for (int i = 0; i < n; ++i) {
+        auto s = make_session(*this, err);
+        if (!s) return {model::Status::Error, "mistral5: " + err};
+        sessions.push_back(std::move(s));
+    }
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
         return {model::Status::Error, "mistral5: " + err};
-    (void) req;
-    auto s = make_session(*this, err);
-    if (!s) return {model::Status::Error, "mistral5: " + err};
-    sessions.push_back(std::move(s));
     for (auto& x : sessions)
         if (model::Result r = x->prepare(); !r.ok()) return r;
     return {};

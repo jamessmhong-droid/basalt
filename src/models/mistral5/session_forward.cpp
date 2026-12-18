@@ -31,6 +31,18 @@ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
     cudaEventRecord(stage_ev_[slot], stream_);
 }
 
+void Session::stage_batch(Work& w, const model::BatchView& v) {
+    const int slot = (int) (stage_n_++ % kStage);
+    core::window_sync::host_sync(stage_ev_[slot]);
+    int32_t* io = io_h_ + (size_t) slot * 2 * kRows;
+    for (int i = 0; i < v.w.rows; ++i) {
+        io[i] = v.w.tokens[(size_t) i];
+        io[w.R + i] = v.w.positions[(size_t) i];
+    }
+    cudaMemcpyAsync(w.io, io, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, stream_);
+    cudaEventRecord(stage_ev_[slot], stream_);
+}
+
 bool Session::check(std::string& err) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -110,6 +122,27 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window) {
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
     mx8(w, b.gdp.in, w.xa, rows, w.proj);
+    if (!bsegs_.empty()) {
+        bf16(b.gdp.ab.w, abw, E, w.xa, rows, w.ab, abw);
+        for (const BSeg& sg : bsegs_) {
+            Session* ss = sg.s;
+            const int r0 = sg.row0, rn = sg.rows;
+            float* ab = ss->rec_ab_ + (size_t) b.state * kRows * abw;
+            float* in = ss->rec_in_ + (size_t) b.state * kRows * cc;
+            float* conv = ss->rec_conv_ + (size_t) b.state * kRows * cc;
+            float* st = ss->gs_ + (size_t) b.state * sf;
+            float* cst = ss->gconv_ + (size_t) b.state * (s.conv - 1) * cc;
+            cudaMemcpyAsync(ab, w.ab + (size_t) r0 * abw, (size_t) rn * abw * 4, cudaMemcpyDeviceToDevice, stream_);
+            cudaMemcpy2DAsync(in, (size_t) cc * 4, w.proj + (size_t) r0 * P, (size_t) P * 4, (size_t) cc * 4, (size_t) rn,
+                              cudaMemcpyDeviceToDevice, stream_);
+            gdp_conv(in, cc, b.gdp.conv, cst, rn, s, conv, stream_);
+            gdp_prep(conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rn, s, stream_);
+            gdp_scan(conv, ab, abw, st, ss->gs_win_ + (size_t) b.state * sf, rn, s, w.go + (size_t) r0 * s.out_cols(), stream_);
+        }
+        gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.gn, stream_);
+        mx8(w, b.gdp.out, w.gn, rows, w.upd);
+        return;
+    }
     float* ab = window ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
     bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, abw);
     float* st = gs_ + (size_t) b.state * sf;
@@ -163,6 +196,32 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                    stream_);
         idx_topk(w.scores, keys, pos + r0, n, g_.top_k, keys, w.sel, stream_);
         sdsa_attend(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, c, keys, w.attn_scr,
+                    w.att + (size_t) r0 * qd, stream_);
+    }
+    mx8(w, s.out, w.att, rows, out);
+}
+
+void Session::sdsa_batch(Work& w, const SdsaWeights& s, int state_idx, const float* x, int rows, const int32_t* pos, float* out) {
+    const int E = g_.n_embd;
+    const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
+    const int H = g_.idx_heads;
+    const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) H));
+    const float scale = 1.0f / std::sqrt((float) g_.head_dim);
+    mx8(w, s.qkv, x, rows, w.proj);
+    bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
+    bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
+    mx8(w, s.idx_q, w.xln, rows, w.iq);
+    for (const BSeg& sg : bsegs_) {
+        const SdsaCache& c = sg.s->caches_[(size_t) state_idx];
+        const int r0 = sg.row0, rn = sg.rows;
+        const int64_t sk = sg.keys;
+        kv_store(w.proj + (size_t) r0 * ld + qd, w.proj + (size_t) r0 * ld + qd + g_.head_dim, ld, pos + r0, rn, c, stream_);
+        idx_prepare(w.iq + (size_t) r0 * H * g_.idx_dim, w.kw + (size_t) r0 * kwr, kwr, s.k_norm, s.k_norm_b, g_.idx_eps,
+                    pos + r0, rn, H, head_scale, c, w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, stream_);
+        idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, rn, H, g_.top_k, c, sk, w.scores, sk,
+                   stream_);
+        idx_topk(w.scores, sk, pos + r0, rn, g_.top_k, sk, w.sel, stream_);
+        sdsa_attend(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, rn, g_.n_head, g_.top_k, scale, c, sk, w.attn_scr,
                     w.att + (size_t) r0 * qd, stream_);
     }
     mx8(w, s.out, w.att, rows, out);
@@ -239,6 +298,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
         }
         read_norm(w.streams, b.attn.read, b.attn_norm, eps, rows, E, w.xa, stream_);
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window);
+        else if (!bsegs_.empty()) sdsa_batch(w, b.sdsa, b.state, w.xa, rows, pos, w.upd);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd);
         write_streams(w.streams, w.upd, b.attn.write, b.attn.retain, g_.max_forget, rows, E, stream_);
         if (b.moe.layer < 0) continue;
@@ -249,8 +309,14 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
         write_streams(w.streams, w.upd, b.ffn.write, b.ffn.retain, g_.max_forget, rows, E, stream_);
     }
     read_norm(w.streams, m_.readout(), m_.output_norm(), eps, rows, E, w.hn, stream_);
-    if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
+    if (!bsegs_.empty()) {
+        for (const BSeg& sg : bsegs_)
+            cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+        mx8(w, m_.head(), w.hn, rows, m_.bt_logits());
+    } else {
+        if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+        if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
+    }
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err) {
@@ -283,6 +349,11 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
         return nullptr;
     }
     return pick_h_;
+}
+
+const int32_t* Session::draw_on(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err) {
+    StreamGuard sg(*this, st);
+    return draw(r, t0, rows, err);
 }
 
 }  // namespace basalt::models::mistral5
