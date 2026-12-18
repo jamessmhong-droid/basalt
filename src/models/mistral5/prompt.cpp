@@ -168,8 +168,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         }
         return most;
     };
-    // Pick the widest expert staging that fits GPU0's real lendable VRAM beside >=2048-row prompt buffers:
-    // 32-96+ GiB Blackwell cards keep whole-layer staging (tile=0); 24 GiB uses 128-expert tiles; 16 GiB uses 64; tighter uses 32.
+    // Pick the widest expert staging that fits GPU0's real lendable VRAM beside >=8192-row prompt buffers:
+    // keep whole-layer staging (tile=0) when 8192 rows fit (big cards or idle 16 GiB), otherwise tile
+    // experts (128 -> 64 -> 32) before shrinking chunk width so multi-slot KV pressure does not crush prefill speed.
+    constexpr int kWideChunk = 8192;
     uint64_t own = work_bytes(rows_) + kMargin;
     int most = most_off();
     int tile = 0;
@@ -181,8 +183,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         for (const core::ExpertTier::CardSlots& c : tier->slots_by_card())
             if (c.device == m_.device()) tier_vram += c.bytes;
         const uint64_t max_budget = avail0 + (tier->partial_lend() ? tier_vram : 0);
-        const uint64_t pref_own = work_bytes(std::min(rows_, 2048)) + kMargin;
-        if (most > 0 && pref_own + 2 * (uint64_t) most * slot > max_budget) {
+        const uint64_t pref_own = work_bytes(std::min(rows_, kWideChunk)) + kMargin;
+        const bool fits_now = pref_own + 2 * (uint64_t) most * slot <= avail0;
+        // Lending evicts GPU0 experts, pushing off-card count toward NE (NL >> 2, so untiled needs 2*NE*slot).
+        const int untiled_off = fits_now ? most : NE;
+        if (most > 0 && !fits_now && pref_own + 2 * (uint64_t) untiled_off * slot > max_budget) {
             if (most > 128 && pref_own + 2 * 128ull * slot <= max_budget) tile = 128;
             else if (most > 64 && pref_own + 2 * 64ull * slot <= max_budget) tile = 64;
             else if (most > 32) tile = 32;
@@ -198,10 +203,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
                           rows_, (unsigned long long) (need >> 20), (unsigned long long) (own >> 20), stage_cnt,
                           tile > 0 ? " tiled" : "", (unsigned long long) (avail >> 20));
         if (avail >= need) break;
-        const uint64_t short_b = need - avail, ask = need + short_b / 4 + 2 * short_b / (uint64_t) NL;
+        const uint64_t short_b = need - avail;
+        const uint64_t ask = tile > 0 ? need + (64ull << 20) : need + short_b / 4 + 2 * short_b / (uint64_t) NL;
         const bool lent = round < 8 && tier->partial_lend() && (tier->lend(ask) || tier->lend(need));
-        if (!lent && rows_ > kMinChunk) {   // narrower buffers: more chunks, each with the same copies
-            rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
+        if (!lent && rows_ > kWideChunk) {   // step 16384 -> 8192 before tiling on wide cards
+            rows_ = fit_ = std::max(kWideChunk, rows_ / 2);
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                               (unsigned long long) (short_b >> 20));
             own = work_bytes(rows_) + kMargin;
@@ -218,8 +224,16 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
             round = -1;
             continue;
         }
-        if (!lent && tile > 32) {
+        if (!lent && (tile == 0 || tile > 32) && most > 32) {
             tile = 32;
+            round = -1;
+            continue;
+        }
+        if (!lent && rows_ > kMinChunk) {   // narrower buffers only after expert staging is at its tightest tile
+            rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
+            basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
+                              (unsigned long long) (short_b >> 20));
+            own = work_bytes(rows_) + kMargin;
             round = -1;
             continue;
         }

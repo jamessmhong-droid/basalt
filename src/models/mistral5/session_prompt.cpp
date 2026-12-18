@@ -3,6 +3,7 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/log.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -52,6 +53,11 @@ bool Session::chunk(const int32_t* tokens, const float* embeds, int& rows, int64
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
 
+void Session::end_prompt() {
+    std::string err;
+    if (!prompt_end(err)) basalt::log::warn("basalt mistral5", "end_prompt: %s", err.c_str());
+}
+
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
@@ -81,6 +87,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int left = r.n_tokens - t0;
         int n = left > chunk_from() ? std::min(PromptPath::kMaxChunk, left) : std::min(m_.slot_rows(), left);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
+        if (n <= kRows && prompt_->began() && !prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
         const bool ok = n > kRows ? chunk(r.tokens + t0, nullptr, n, at, err) : forward(r.tokens + t0, n, at, 0, nullptr, err);
         if (!ok) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
@@ -93,6 +100,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     }
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
+    // Release borrowed VRAM tier copies between gridded chunks so active decode slots run on the full tier.
+    if (r.between && !prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
     if (done == r.n_tokens) stale_ = false;
     return {};
 }

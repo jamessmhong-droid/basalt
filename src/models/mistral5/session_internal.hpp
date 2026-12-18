@@ -20,6 +20,7 @@
 
 #include <cuda_runtime.h>
 
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -111,6 +112,22 @@ public:
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
     int batch_rows() const override { return kRows; }
     bool slot_logit_bias() const override { return true; }
+
+    // session_prompt.cpp (decode-between-prefill-chunks interleaving beside active slots)
+    void end_prompt() override;
+    int prefill_window_rows() const override { return 8192; }
+    int prefill_alone_rows() const override { return 0; }
+    int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
+    int64_t prefill_between_min_rows() const override { return 16384; }
+
+    // session_state.cpp (DeltaProduct/MTP checkpoints and RAM conversation cache parking)
+    size_t running_bytes() const override;
+    model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
+    model::Result running_restored(int64_t pos, const uint8_t* head) override;
+    size_t cells_bytes(int64_t positions) const override;
+    model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    model::Result copy_cells_from(ModelSession& from, int64_t positions) override;
 
     // session_mtp.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;

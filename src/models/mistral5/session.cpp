@@ -327,11 +327,25 @@ bool elastic_kv(int64_t kv_base, int64_t context) {
 
 int64_t kv_start_positions(int64_t kv_base, int64_t context) { return elastic_kv(kv_base, context) ? kv_base : context; }
 
+namespace {
+// Double up to 64K, then step in 32K increments (~196 MiB/slot) so multi-slot prompts above 64K/128K
+// do not over-allocate hundreds of MiB per slot (sdsa kernels never read beyond pos[r] + 1).
+int64_t kv_step_target(int64_t positions, int64_t kv_base, int64_t context) {
+    constexpr int64_t kLinearFrom = 65536;
+    constexpr int64_t kLinearStep = 32768;
+    int64_t target = kv_base;
+    while (target < positions && target < kLinearFrom && target < context) target <<= 1;
+    if (positions > target && target < context) {
+        const int64_t over = positions - target;
+        target += ((over + kLinearStep - 1) / kLinearStep) * kLinearStep;
+    }
+    return std::min<int64_t>(target, context);
+}
+}  // namespace
+
 bool Session::ensure_positions(int64_t positions, std::string& err) {
     if (!elastic_ || positions <= backed_) return true;
-    int64_t target = m_.kv_base();
-    while (target < positions && target < m_.context()) target <<= 1;
-    target = std::min<int64_t>(target, m_.context());
+    const int64_t target = kv_step_target(positions, m_.kv_base(), m_.context());
     core::ExpertTier* tier = m_.tier();
     const uint64_t keep = tier ? tier->free_floor() : (256ull << 20);
     std::string e;
@@ -379,9 +393,7 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
 
 void Session::trim_positions(int64_t positions) {
     if (!elastic_) return;
-    int64_t target = m_.kv_base();
-    while (target < positions && target < m_.context()) target <<= 1;
-    target = std::min<int64_t>(target, m_.context());
+    const int64_t target = kv_step_target(positions, m_.kv_base(), m_.context());
     if (backed_ <= target) return;
     cudaStreamSynchronize(stream_);
     for (size_t i = 0; i < kv_ea_.size(); ++i) kv_ea_[i]->trim((uint64_t) target * kv_row_[i]);
