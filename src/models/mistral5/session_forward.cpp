@@ -163,9 +163,9 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window) {
         for (const BSeg& sg : bsegs_) {
             Session* ss = sg.s;
             const int r0 = sg.row0, rn = sg.rows;
-            float* ab = ss->rec_ab_ + (size_t) b.state * slot_rows(g_) * abw;
-            float* in = ss->rec_in_ + (size_t) b.state * slot_rows(g_) * cc;
-            float* conv = ss->rec_conv_ + (size_t) b.state * slot_rows(g_) * cc;
+            float* ab = ss->rec_ab_ + (size_t) b.state * m_.slot_rows() * abw;
+            float* in = ss->rec_in_ + (size_t) b.state * m_.slot_rows() * cc;
+            float* conv = ss->rec_conv_ + (size_t) b.state * m_.slot_rows() * cc;
             float* st = ss->gs_ + (size_t) b.state * sf;
             float* cst = ss->gconv_ + (size_t) b.state * (s.conv - 1) * cc;
             cudaMemcpyAsync(ab, w.ab + (size_t) r0 * abw, (size_t) rn * abw * 4, cudaMemcpyDeviceToDevice, stream_);
@@ -179,13 +179,13 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window) {
         mx8(w, b.gdp.out, w.gn, rows, w.upd);
         return;
     }
-    float* ab = window ? rec_ab_ + (size_t) b.state * slot_rows(g_) * abw : w.ab;
+    float* ab = window ? rec_ab_ + (size_t) b.state * m_.slot_rows() * abw : w.ab;
     bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, abw);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
-        float* in = rec_in_ + (size_t) b.state * slot_rows(g_) * cc;
-        float* conv = rec_conv_ + (size_t) b.state * slot_rows(g_) * cc;
+        float* in = rec_in_ + (size_t) b.state * m_.slot_rows() * cc;
+        float* conv = rec_conv_ + (size_t) b.state * m_.slot_rows() * cc;
         cudaMemcpy2DAsync(in, (size_t) cc * 4, w.proj, (size_t) P * 4, (size_t) cc * 4, (size_t) rows, cudaMemcpyDeviceToDevice, stream_);
         gdp_conv(in, cc, b.gdp.conv, cst, rows, s, conv, stream_);
         gdp_prep(conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);   // the records keep the prepared rows

@@ -115,7 +115,7 @@ struct Own {
 
 // `cache` (bytes a position -> the cache's rows over the context) takes the attention caches.
 template <class A, class C>
-void lay_own(Own& o, const Geometry& g, int64_t context, KvFmt kv, bool mtp, A&& a, C&& cache) {
+void lay_own(Own& o, const Geometry& g, int64_t context, KvFmt kv, bool mtp, int sr, A&& a, C&& cache) {
     (void) context;
     const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
     const int ng = g.gdp_layers(), ns = g.sdsa_layers();
@@ -133,7 +133,7 @@ void lay_own(Own& o, const Geometry& g, int64_t context, KvFmt kv, bool mtp, A&&
     }
     const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
     o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
-    const int SR = slot_rows(g);
+    const int SR = sr;
     o.rec_in = f((int64_t) ng * SR * cc), o.rec_conv = f((int64_t) ng * SR * cc), o.rec_ab = f((int64_t) ng * SR * ab);
     o.logits = f((int64_t) SR * g.n_vocab);
     o.lp = f((int64_t) bk::row_logprobs_scratch_floats(SR, g.n_vocab) + (int64_t) SR * bk::kLogprobStride);
@@ -184,7 +184,7 @@ uint64_t shared_bytes(const Geometry& g, int64_t context) {
     return sum + PromptPath::bytes(g, context) + sh_pad;   // shared graphs + cuBLAS/PromptPath context
 }
 
-uint64_t slot_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
+uint64_t slot_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp, int64_t kv_base, int sr) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -192,9 +192,9 @@ uint64_t slot_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
         return mark;
     };
     Own o;
-    const int64_t start = kv_start_positions(g, context);
+    const int64_t start = kv_start_positions(kv_base, context);
     constexpr size_t kVmmGran = 2ull << 20;
-    lay_own(o, g, context, kv, mtp, count, [&](size_t row) {
+    lay_own(o, g, context, kv, mtp, sr, count, [&](size_t row) {
         const size_t b = (size_t) start * row;
         return count((b + kVmmGran - 1) / kVmmGran * kVmmGran);
     });
@@ -202,11 +202,11 @@ uint64_t slot_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
         Drafts d;
         lay_drafts(d, g, context, count);
     }
-    return sum + ((g.n_moe >= 32 ? 16ull : 32ull) << 20);   // per-slot graph/cache headroom
+    return sum + ((sr < kRows ? 16ull : 32ull) << 20);   // per-slot graph/cache headroom
 }
 
-uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
-    return shared_bytes(g, context) + slot_bytes(g, context, kv, mtp);
+uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp, int64_t kv_base, int sr) {
+    return shared_bytes(g, context) + slot_bytes(g, context, kv, mtp, kv_base, sr);
 }
 
 Session::~Session() {
@@ -242,9 +242,9 @@ bool Session::init(std::string& err) {
     bool ok = true;
     const auto a = [&](size_t b) { return alloc(b, ok); };
     Own o;
-    elastic_ = elastic_kv(g_, m_.context());
+    elastic_ = elastic_kv(m_.kv_base(), m_.context());
     std::string kv_err;
-    lay_own(o, g_, m_.context(), m_.kv_fmt(), m_.mtp() != nullptr, a, [&](size_t row) -> void* {
+    lay_own(o, g_, m_.context(), m_.kv_fmt(), m_.mtp() != nullptr, m_.slot_rows(), a, [&](size_t row) -> void* {
         if (!elastic_) return a((size_t) m_.context() * row);
         auto ea = std::make_unique<core::ElasticArray>();
         if (!ea->open((uint64_t) m_.context() * row, kv_err, /*step_granules=*/1)) {
@@ -275,7 +275,7 @@ bool Session::init(std::string& err) {
     // finite
     // (elastic: each position's cells are zeroed as they are backed)
     if (elastic_) {
-        if (!ensure_positions(kv_start_positions(g_, m_.context()), err)) return false;
+        if (!ensure_positions(kv_start_positions(m_.kv_base(), m_.context()), err)) return false;
     } else {
         for (const SdsaCache& c : caches_) {
             cudaMemsetAsync(c.kv, 0, (size_t) m_.context() * kv_row_bytes(c.fmt), stream_);
@@ -317,19 +317,19 @@ bool Session::init(std::string& err) {
     return true;
 }
 
-bool elastic_kv(const Geometry& g, int64_t context) {
+bool elastic_kv(int64_t kv_base, int64_t context) {
     static const bool on = [] {
         const char* v = std::getenv("MISTRAL5_ELASTIC_KV");
         return !v || !v[0] || std::atoi(v) != 0;
     }();
-    return on && context > kv_base_for(g);
+    return on && context > kv_base;
 }
 
-int64_t kv_start_positions(const Geometry& g, int64_t context) { return elastic_kv(g, context) ? kv_base_for(g) : context; }
+int64_t kv_start_positions(int64_t kv_base, int64_t context) { return elastic_kv(kv_base, context) ? kv_base : context; }
 
 bool Session::ensure_positions(int64_t positions, std::string& err) {
     if (!elastic_ || positions <= backed_) return true;
-    int64_t target = kv_base_for(g_);
+    int64_t target = m_.kv_base();
     while (target < positions && target < m_.context()) target <<= 1;
     target = std::min<int64_t>(target, m_.context());
     core::ExpertTier* tier = m_.tier();
@@ -379,7 +379,7 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
 
 void Session::trim_positions(int64_t positions) {
     if (!elastic_) return;
-    int64_t target = kv_base_for(g_);
+    int64_t target = m_.kv_base();
     while (target < positions && target < m_.context()) target <<= 1;
     target = std::min<int64_t>(target, m_.context());
     if (backed_ <= target) return;
@@ -438,10 +438,10 @@ bool Session::settle(int64_t pos, std::string& err) {
     } else {
         for (const BlockWeights& b : m_.blocks())
             if (b.b.kind == Kind::Gdp)
-                gdp_scan(rec_conv_ + (size_t) b.state * slot_rows(g_) * cc, rec_ab_ + (size_t) b.state * slot_rows(g_) * abw, abw,
+                gdp_scan(rec_conv_ + (size_t) b.state * m_.slot_rows() * cc, rec_ab_ + (size_t) b.state * m_.slot_rows() * abw, abw,
                          gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
     }
-    gdp_conv_commit(rec_in_, cc, (int64_t) slot_rows(g_) * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
+    gdp_conv_commit(rec_in_, cc, (int64_t) m_.slot_rows() * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
     if (m_.mtp()) {
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
         const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)

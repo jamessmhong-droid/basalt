@@ -168,10 +168,26 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         }
         return most;
     };
-    // the room: the buffers, and staging of experts off the card (whole-layer if <= 3 GiB, else tiled 64-expert ping-pong)
+    // Pick the widest expert staging that fits GPU0's real lendable VRAM beside >=2048-row prompt buffers:
+    // 32-96+ GiB Blackwell cards keep whole-layer staging (tile=0); 24 GiB uses 128-expert tiles; 16 GiB uses 64; tighter uses 32.
     uint64_t own = work_bytes(rows_) + kMargin;
     int most = most_off();
-    int tile = (most > 64 && 2 * (uint64_t) most * slot > (3ull << 30)) ? 64 : 0;
+    int tile = 0;
+    {
+        size_t f0 = 0, t0 = 0;
+        cudaMemGetInfo(&f0, &t0);
+        const uint64_t avail0 = f0 > tier->free_floor() ? f0 - tier->free_floor() : 0;
+        uint64_t tier_vram = 0;
+        for (const core::ExpertTier::CardSlots& c : tier->slots_by_card())
+            if (c.device == m_.device()) tier_vram += c.bytes;
+        const uint64_t max_budget = avail0 + (tier->partial_lend() ? tier_vram : 0);
+        const uint64_t pref_own = work_bytes(std::min(rows_, 2048)) + kMargin;
+        if (most > 0 && pref_own + 2 * (uint64_t) most * slot > max_budget) {
+            if (most > 128 && pref_own + 2 * 128ull * slot <= max_budget) tile = 128;
+            else if (most > 64 && pref_own + 2 * 64ull * slot <= max_budget) tile = 64;
+            else if (most > 32) tile = 32;
+        }
+    }
     for (int round = 0;; ++round) {
         const int stage_cnt = tile > 0 ? tile : most;
         const uint64_t need = own + 2 * (uint64_t) stage_cnt * slot;   // above the tier's floor
@@ -192,7 +208,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
             round = -1;
             continue;
         }
-        if (!lent && tile == 0 && most > 64) {
+        if (!lent && tile == 0 && most > 128) {
+            tile = 128;
+            round = -1;
+            continue;
+        }
+        if (!lent && (tile == 0 || tile > 64) && most > 64) {
             tile = 64;
             round = -1;
             continue;

@@ -341,8 +341,36 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const int slots = std::max(req.sessions, 1);
     slots_ = slots;
     const char* vr = std::getenv("MISTRAL5_VISION_RESERVE");
-    const uint64_t need = shared_bytes(g, want) + (uint64_t) slots * slot_bytes(g, want, kv_, mtp_) +
-                          ((vr && vr[0] == '1') ? vision_room : 0);
+    const uint64_t vis_add = (vr && vr[0] == '1') ? vision_room : 0;
+    uint64_t ex_slot = 0;
+    for (const ExpertLayer& el : pack_.experts) ex_slot = std::max(ex_slot, (el.blob_bytes + 255) / 256 * 256);
+    const uint64_t min_tier = (uint64_t) pack_.experts.size() * (uint64_t) g.n_used * ex_slot;
+    const uint64_t floor_all = (uint64_t) reserve.mib * kMiB + (128ull << 20);   // reserve + res.modules
+    const uint64_t sh_b = shared_bytes(g, want);
+    // Fit kv_base_ (32768 -> 2048) and slot_rows_ (16 -> kMaxDrafts+1) to actual GPU0 VRAM (16 GiB .. 96+ GiB Blackwell):
+    // cards with ample headroom (e.g. RTX 5090 32 GB, RTX PRO 6000 96 GB, or 16 GB on Nano) keep full 32768 / 16.
+    kv_base_ = std::min<int64_t>(kKvBase, want);
+    slot_rows_ = kRows;
+    auto calc_need = [&](int64_t kb, int sr) {
+        return sh_b + (uint64_t) slots * slot_bytes(g, want, kv_, mtp_, kb, sr) + vis_add;
+    };
+    const uint64_t target_cap = free_b > (min_tier + floor_all) ? free_b - min_tier - floor_all : 0;
+    uint64_t need = calc_need(kv_base_, slot_rows_);
+    if (need > target_cap) {
+        for (int64_t kb : {16384ll, 8192ll, 4096ll, 2048ll}) {
+            if (kb >= kv_base_) continue;
+            kv_base_ = kb;
+            need = calc_need(kv_base_, slot_rows_);
+            if (need <= target_cap) break;
+        }
+    }
+    if (need > target_cap && slot_rows_ > kMaxDrafts + 1) {
+        slot_rows_ = kMaxDrafts + 1;
+        need = calc_need(kv_base_, slot_rows_);
+    }
+    if (kv_base_ < std::min<int64_t>(kKvBase, want) || slot_rows_ < kRows)
+        basalt::log::info("basalt mistral5", "GPU0 VRAM fit (%.1f GiB free, %.2f GiB min tier): elastic KV base %lld, slot window %d",
+                          (double) free_b / (double) kGiB, (double) min_tier / (double) kGiB, (long long) kv_base_, slot_rows_);
     reserve_mib_ = reserve.mib;
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +

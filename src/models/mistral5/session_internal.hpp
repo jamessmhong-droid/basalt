@@ -64,11 +64,9 @@ struct Work {
 /// and back the positions a conversation reaches, in powers of two from kKvBase (an attention row reads every key below
 /// keys_of(), a power of two), lending the tier's copies as they grow; a new conversation gives them back.
 constexpr int64_t kKvBase = 32768;
-inline int64_t kv_base_for(const Geometry& g) { return g.n_moe >= 32 ? 2048 : kKvBase; }
-inline int slot_rows(const Geometry& g) { return g.n_moe >= 32 ? (kMaxDrafts + 1) : kRows; }
-bool elastic_kv(const Geometry& g, int64_t context);
-/// The positions the caches back at start: the whole context, or kv_base_for(g) when elastic.
-int64_t kv_start_positions(const Geometry& g, int64_t context);
+bool elastic_kv(int64_t kv_base, int64_t context);
+/// The positions the caches back at start: the whole context, or kv_base when elastic.
+int64_t kv_start_positions(int64_t kv_base, int64_t context);
 
 /// The forward's scratch of `R` rows for `context` positions: taken into `bufs`, or (bufs null) only counted into `bytes`.
 bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes);
@@ -108,7 +106,7 @@ public:
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
-    int max_verify_window() const override { return slot_rows(g_); }
+    int max_verify_window() const override { return m_.slot_rows(); }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
     int batch_rows() const override { return kRows; }

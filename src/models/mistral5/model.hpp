@@ -115,6 +115,8 @@ public:
     float* bt_logits() const { return bt_logits_; }
     PromptPath* prompt() const { return prompt_.get(); }
     int slots() const { return slots_; }
+    int64_t kv_base() const { return kv_base_; }
+    int slot_rows() const { return slot_rows_; }
 
 private:
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
@@ -157,13 +159,15 @@ private:
     float* bt_logits_ = nullptr;
     std::unique_ptr<PromptPath> prompt_;
     int slots_ = 1;
+    int64_t kv_base_ = 32768;
+    int slot_rows_ = 16;
 };
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes a session takes for `context` positions beside the weights: its caches, its states and its scratch.
 uint64_t shared_bytes(const Geometry& g, int64_t context);
-uint64_t slot_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp);
-uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp);
+uint64_t slot_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp, int64_t kv_base = 32768, int slot_rows = 16);
+uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp, int64_t kv_base = 32768, int slot_rows = 16);
 
 }  // namespace basalt::models::mistral5
