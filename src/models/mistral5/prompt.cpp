@@ -246,7 +246,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
                     if (src.dev) {
                         tl.dev_up[(size_t) j] = src.dev;
                     } else {
-                        const uint8_t* from = src.peer ? src.peer : tier->host_blob(l, e0 + j);
+                        const uint8_t* hb = !tier->peer_p2p(l) ? tier->pinned_blob(l, e0 + j) : nullptr;
+                        const uint8_t* from = hb ? hb : (src.peer ? src.peer : tier->host_blob(l, e0 + j));
                         tl.slot_of[(size_t) j] = k;
                         tl.copies.push_back({k++, from, bb});
                     }
@@ -263,7 +264,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
                 const uint8_t* dev = src.dev;
                 if (!dev) {
                     dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
-                    const uint8_t* from = src.peer ? src.peer : tier->host_blob(l, e);
+                    const uint8_t* hb = !tier->peer_p2p(l) ? tier->pinned_blob(l, e) : nullptr;
+                    const uint8_t* from = hb ? hb : (src.peer ? src.peer : tier->host_blob(l, e));
                     ram_[(size_t) l].push_back({k++, from, m_.pack().experts[(size_t) l].blob_bytes});
                 }
                 up[(size_t) l * NE + e] = dev;
