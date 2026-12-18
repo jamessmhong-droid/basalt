@@ -53,6 +53,8 @@ struct Work {
     int32_t* sel = nullptr;                                     // [pass][top_k]
     void* attn_scr = nullptr;
     int32_t* io = nullptr;                                      // tokens [R], positions [R]
+    void* region = nullptr;                                     // proj, conv, go, gn, att and ffh, end to end
+    size_t region_bytes = 0;
 };
 
 /// Elastic KV (default; MISTRAL5_ELASTIC_KV=0 turns it off): the attention caches reserve the whole context's addresses
