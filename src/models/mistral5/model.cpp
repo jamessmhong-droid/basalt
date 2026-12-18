@@ -354,7 +354,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     auto calc_need = [&](int64_t kb, int sr) {
         return sh_b + (uint64_t) slots * slot_bytes(g, want, kv_, mtp_, kb, sr) + vis_add;
     };
-    const uint64_t target_cap = free_b > (min_tier + floor_all) ? free_b - min_tier - floor_all : 0;
+    const uint64_t hard_cap = free_b > (min_tier + floor_all) ? free_b - min_tier - floor_all : 0;
+    // On multi-slot runs, also preserve ~7.1 GiB of lendable GPU0 tier headroom (when the card can hold it) so
+    // PromptPath keeps wide 8,192-row prefill chunks instead of dropping to 4,096 rows due to idle elastic KV reserves.
+    const uint64_t prefill_tier = (slots > 1 && free_b >= (9ull << 30)) ? std::max<uint64_t>(min_tier, 7300ull << 20) : min_tier;
+    const uint64_t target_cap = free_b > (prefill_tier + floor_all) ? free_b - prefill_tier - floor_all : hard_cap;
     uint64_t need = calc_need(kv_base_, slot_rows_);
     if (need > target_cap) {
         for (int64_t kb : {16384ll, 8192ll, 4096ll, 2048ll}) {
@@ -364,7 +368,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             if (need <= target_cap) break;
         }
     }
-    if (need > target_cap && slot_rows_ > kMaxDrafts + 1) {
+    if ((need > hard_cap || (slots >= 10 && need > target_cap)) && slot_rows_ > kMaxDrafts + 1) {
         slot_rows_ = kMaxDrafts + 1;
         need = calc_need(kv_base_, slot_rows_);
     }
