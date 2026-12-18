@@ -13,6 +13,7 @@
 #include "basalt/core/graph.hpp"
 #include "basalt/core/head_draws.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/model.hpp"
@@ -55,15 +56,19 @@ struct Work {
     int32_t* io = nullptr;                                      // tokens [R], positions [R]
     void* region = nullptr;                                     // proj, conv, go, gn, att and ffh, end to end
     size_t region_bytes = 0;
+    void* wg_act = nullptr;                                     // wgemm NVFP4 BF16 packed activations (<= kRows)
+    kernels::wgemm::Workspace wg_ws;                            // wgemm NVFP4 split-K workspace
 };
 
 /// Elastic KV (default; MISTRAL5_ELASTIC_KV=0 turns it off): the attention caches reserve the whole context's addresses
 /// and back the positions a conversation reaches, in powers of two from kKvBase (an attention row reads every key below
 /// keys_of(), a power of two), lending the tier's copies as they grow; a new conversation gives them back.
 constexpr int64_t kKvBase = 32768;
-bool elastic_kv(int64_t context);
-/// The positions the caches back at start: the whole context, or kKvBase when elastic.
-int64_t kv_start_positions(int64_t context);
+inline int64_t kv_base_for(const Geometry& g) { return g.n_moe >= 32 ? 2048 : kKvBase; }
+inline int slot_rows(const Geometry& g) { return g.n_moe >= 32 ? (kMaxDrafts + 1) : kRows; }
+bool elastic_kv(const Geometry& g, int64_t context);
+/// The positions the caches back at start: the whole context, or kv_base_for(g) when elastic.
+int64_t kv_start_positions(const Geometry& g, int64_t context);
 
 /// The forward's scratch of `R` rows for `context` positions: taken into `bufs`, or (bufs null) only counted into `bytes`.
 bool work_layout(Work& w, const Geometry& g, int R, int64_t context, std::vector<void*>* bufs, uint64_t* bytes);
@@ -81,7 +86,7 @@ struct Drafts {
     int32_t* io_h = nullptr;    // pinned
     float* lp_h = nullptr;      // pinned
     std::map<int, core::CapturedGraph> graphs;
-    std::set<int> direct;
+    std::set<int> direct, graphless;
     int pending = 0;
 };
 
@@ -103,7 +108,7 @@ public:
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
-    int max_verify_window() const override { return kRows; }
+    int max_verify_window() const override { return slot_rows(g_); }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
     int batch_rows() const override { return kRows; }
@@ -207,7 +212,7 @@ private:
     float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
     size_t gs_floats_ = 0;
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
-    std::set<uint64_t> direct_;
+    std::set<uint64_t> direct_, graphless_;
     float* logits_ = nullptr;                // [kRows][V]
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // [kRows][E] the last window's rows' final normed states

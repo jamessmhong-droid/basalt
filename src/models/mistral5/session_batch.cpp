@@ -74,6 +74,16 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
         } else if (*seen == model::BatchShared::kGraphless || model::batch_capture_held().load(std::memory_order_relaxed)) {
             launch_direct();
         } else {
+            size_t free_b = 0, tot_b = 0;
+            cudaMemGetInfo(&free_b, &tot_b);
+            if (free_b < (160ull << 20)) {
+                *seen = model::BatchShared::kGraphless;
+                if (!sh.graph_short_noted) {
+                    sh.graph_short_noted = true;
+                    basalt::log::warn("basalt mistral5", "batch graph found no device memory: composition runs direct");
+                }
+                launch_direct();
+            } else {
             core::CapturedGraph fresh;
             ok = fresh.begin(stream_, err);
             if (ok) {
@@ -104,6 +114,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
                     core::CapturedGraph& stored = sh.graphs.insert(std::move(gkey), std::move(fresh));
                     ok = stored.launch(stream_, err);
                 }
+            }
             }
         }
     } catch (const std::exception& e) {

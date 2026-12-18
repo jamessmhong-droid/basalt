@@ -63,6 +63,7 @@ public:
 
 private:
     void issue(int l);
+    void issue_tile(int l, int t, int bank);
     bool alloc_all(std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
@@ -80,7 +81,8 @@ private:
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products
     int32_t *iota_ = nullptr, *bounds1_ = nullptr;   // 0.. rows_ * k; {0, rows}
-    void* xq_ = nullptr;                             // q8_1 or MXFP8 planes of a product's input
+    void* xq_ = nullptr;                             // q8_1, MXFP8 or NVFP4 planes of a product's input
+    float* fp4_gs_ = nullptr;                        // per-row NVFP4 dense activation scales
     uint16_t* xb_ = nullptr;                         // a BF16 product's input rows
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;
@@ -93,12 +95,19 @@ private:
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
+    int stage_tile_ = 0;                // 0: whole-layer staging; >0: experts per ping-pong tile (e.g. 64)
     struct Staged {
         int k;
         const uint8_t* host;
         uint64_t bytes;
     };
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
+    struct Tile {
+        std::vector<Staged> copies;
+        std::vector<const uint8_t*> dev_up;          // [n] resident dev ptr or null if staged
+        std::vector<int> slot_of;                    // [n] staging slot k or -1 if resident
+    };
+    std::vector<std::vector<Tile>> tiles_;           // [moe layer][tile]
 };
 
 }  // namespace basalt::models::mistral5

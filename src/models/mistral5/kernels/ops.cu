@@ -117,6 +117,18 @@ __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y,
     }
 }
 
+__global__ void relu2_range_kernel(float* __restrict__ x, int64_t cols, const int32_t* __restrict__ first,
+                                   const int32_t* __restrict__ end, float cap) {
+    const int64_t r0 = *first, r1 = *end;
+    const int64_t n = (r1 - r0) * cols;
+    if (n <= 0) return;
+    float* p = x + r0 * cols;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const float v = fmaxf(cap * tanhf(p[i] / cap), 0.0f);
+        p[i] = v * v;
+    }
+}
+
 __global__ void add_kernel(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         y[i] = a[i] + b[i];
@@ -196,7 +208,7 @@ __global__ void gdp_conv_commit_kernel(const float* __restrict__ in, int64_t ld,
 constexpr int kPrepThreads = 256;
 __global__ void __launch_bounds__(kPrepThreads) gdp_prep_kernel(float* __restrict__ conv, float* __restrict__ ab, int64_t ld_ab,
                                                                 const float* __restrict__ a_log, const float* __restrict__ dt_bias,
-                                                                int heads, int n) {
+                                                                int heads, int n, float decay_min) {
     const int r = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int qc = heads * kGdpK, kc = heads * n * kGdpK, cols = qc + kc + heads * n * kGdpV;
     float* cr = conv + (size_t) r * cols;
@@ -215,7 +227,13 @@ __global__ void __launch_bounds__(kPrepThreads) gdp_prep_kernel(float* __restric
     float* abr = ab + (size_t) r * ld_ab;
     for (int i = threadIdx.x; i < heads * (1 + n); i += kPrepThreads) {
         const float x = abr[i];
-        abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
+        if (i < heads) {
+            float ld = -expf(a_log[i]) * softplusf(x + dt_bias[i]);
+            if (decay_min < 0.0f) ld = fmaxf(ld, decay_min);
+            abr[i] = expf(ld);
+        } else {
+            abr[i] = 1.0f / (1.0f + expf(-x));
+        }
     }
 }
 
@@ -405,6 +423,12 @@ void relu2(const float* x, float* y, int64_t n, float cap, void* stream) {
     check("relu2");
 }
 
+void relu2_range(float* x, int64_t cols, const int32_t* first, const int32_t* end, float cap, void* stream) {
+    if (cols <= 0) return;
+    relu2_range_kernel<<<256, 256, 0, (cudaStream_t) stream>>>(x, cols, first, end, cap);
+    check("relu2_range");
+}
+
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream) {
     if (rows <= 0) return;
@@ -464,7 +488,7 @@ void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* stat
 void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, int rows, const GdpShape& s,
               void* stream) {
     if (rows <= 0) return;
-    gdp_prep_kernel<<<rows, kPrepThreads, 0, (cudaStream_t) stream>>>(conv, ab, ld_ab, a_log, dt_bias, s.heads, s.n);
+    gdp_prep_kernel<<<rows, kPrepThreads, 0, (cudaStream_t) stream>>>(conv, ab, ld_ab, a_log, dt_bias, s.heads, s.n, s.decay_min);
     check("gdp_prep");
 }
 

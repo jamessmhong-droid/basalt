@@ -23,8 +23,9 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     stale_ = true;   // until the window is in
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
-        const int n = std::min(kRows, r.n_tokens - t0);
+    const int SR = slot_rows(g_);
+    for (int t0 = 0; t0 < r.n_tokens; t0 += SR) {
+        const int n = std::min(SR, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));

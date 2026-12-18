@@ -35,16 +35,22 @@ import numpy as np
 
 import checkpoint as C
 import model_sections as S
+import fp4q_cuda
 from checkpoint_experts import mxfp4_rows
-from fp8_fp4_codecs import _e4m3_f32_into
+from fp8_fp4_codecs import _e4m3_f32_into, fp4q_rows
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "mistral5"
-MXFP4, MXFP8 = 39, 46
-TYPE_ID = {"F32": 0, "BF16": 30, "MXFP4": 39, "MXFP8": 46}
+MXFP4, NVFP4_PLANES, MXFP8 = 39, 45, 46
+TYPE_ID = {"F32": 0, "BF16": 30, "MXFP4": 39, "NVFP4_PLANES": 45, "MXFP8": 46}
+
+
+def nvfp4_scale_tiles(sc: np.ndarray) -> np.ndarray:
+    rows, groups = sc.shape
+    return np.ascontiguousarray(sc.reshape(rows // 128, 4, 32, groups // 4, 4).transpose(0, 3, 2, 1, 4)).reshape(-1)
 EXPERTS_PER_JOB = 16
 ROWS_PER_JOB = 2048
 N_SPECIAL = 1000
@@ -103,7 +109,7 @@ def mxfp8_scaled(x: np.ndarray, scales: np.ndarray | None) -> bytes:
 class Checkpoint:
     """Mistral's consolidated release: consolidated-NNNNN-of-NNNNN.safetensors, params.json, tekken.json."""
 
-    def __init__(self, d):
+    def __init__(self, d, overlay_dir=None):
         self.dir = pathlib.Path(d)
         for f in ("params.json", "tekken.json"):
             if not (self.dir / f).is_file():
@@ -120,6 +126,19 @@ class Checkpoint:
                     continue
                 a, b = v["data_offsets"]
                 self.t[k] = (str(p), base + a, v["dtype"], list(v["shape"]), b - a)
+        self.overlaid = 0
+        if overlay_dir:
+            od = pathlib.Path(overlay_dir)
+            for p in sorted(od.glob("*.safetensors")):
+                head, base = S.read_safetensors_header(p)
+                for k, v in head.items():
+                    if k == "__metadata__":
+                        continue
+                    a, b = v["data_offsets"]
+                    if k in self.t:
+                        self.overlaid += 1
+                    self.t[k] = (str(p), base + a, v["dtype"], list(v["shape"]), b - a)
+            print(f"overlay {od}: overrode {self.overlaid} tensors", flush=True)
 
     def need(self, name: str, dtype, shape=None):
         if name not in self.t:
@@ -163,12 +182,14 @@ class Geometry:
         moe, gdp, dsa = prm["moe"], prm["gdp"], prm["dsa"]
         if not moe.get("shortcut_moe_pos1") or not moe.get("expert_latent_rms_norm"):
             raise S.ConvertError("params.json: a shortcut latent MoE is expected")
-        if moe.get("renorm_strategy") != "NORMALIZED_SIGMOID" or moe.get("router_bias_space") != "score":
-            raise S.ConvertError("params.json: sigmoid routing with a score-space bias is expected")
+        if moe.get("renorm_strategy") != "NORMALIZED_SIGMOID" or moe.get("router_bias_space") not in ("score", "logit"):
+            raise S.ConvertError("params.json: sigmoid routing with score/logit bias space is expected")
+        self.router_bias_space = moe.get("router_bias_space", "score")
         if gdp.get("output_gate") != "mamba2" or gdp["n_qk_heads"] != gdp["n_v_heads"]:
             raise S.ConvertError("params.json: GDP with a mamba2 output gate and n_qk_heads == n_v_heads is expected")
-        if (gdp.get("decay") or {}).get("activation") != "softplus" or (gdp.get("decay") or {}).get("lower_bound"):
-            raise S.ConvertError("params.json: a softplus GDP decay without a lower bound is expected")
+        if (gdp.get("decay") or {}).get("activation") != "softplus":
+            raise S.ConvertError("params.json: a softplus GDP decay is expected")
+        self.decay_lower_bound = (gdp.get("decay") or {}).get("lower_bound")
         sharing = dsa.get("sharing")
         if sharing and any(s not in ("off", "full") for s in sharing.split(",")):
             raise S.ConvertError("params.json: dsa.sharing other than off/full")
@@ -219,8 +240,8 @@ def _bf16_raw(ck, name, shape=None):
 class Plan:
     """The gguf section: (name, type, shape [rows, cols] or [n], byte producer)."""
 
-    def __init__(self, ck: Checkpoint, g: Geometry, vision: bool):
-        self.ck, self.g = ck, g
+    def __init__(self, ck: Checkpoint, g: Geometry, vision: bool, dense_nvfp4: bool = False):
+        self.ck, self.g, self.dense_nvfp4 = ck, g, dense_nvfp4
         self.items: list[tuple[str, str, list[int], object, str]] = []
         H = g.n_embd
         conv_q, conv_k, conv_v = g.gdp_heads * g.gdp_k, g.gdp_heads * g.gdp_n * g.gdp_k, g.gdp_heads * g.gdp_n * g.gdp_v
@@ -253,7 +274,7 @@ class Plan:
         self.f32("output_norm", "norm.weight", [H])
         self.f32("readout", "wide_residual_readout.read_logit", [3])
         self.bf16("token_embd", "tok_embeddings.weight", [g.vocab, H])
-        self.mx("output", ["output.weight"], [g.vocab], H, own=True)
+        self.mx("output", ["output.weight"], [g.vocab], H, own=True, allow_fp4=False)
         if g.mtp:
             p, b = "mtp_layers.0.", "mtp."
             self.f32(b + "enorm", "mtp_norm_e.weight", [H])
@@ -300,13 +321,32 @@ class Plan:
             self.ck.need(s, "BF16", [r, k])
         self.add(name, "F32", [sum(rows), k], lambda: b"".join(_f32(self.ck, s) for s in srcs), "f32")
 
-    def mx(self, name, srcs, rows, cols, own=False):
-        """MXFP8 from BF16: the release's qscale_weight when it has one (own=False), else the computed scales."""
+    def mx(self, name, srcs, rows, cols, own=False, allow_fp4=True):
+        """MXFP8 or NVFP4_PLANES (when dense_nvfp4 & aligned) from BF16."""
         for s, r in zip(srcs, rows):
             self.ck.need(s, "BF16", [r, cols])
-            if not own:
-                self.ck.need(s.replace(".weight", ".qscale_weight"), "F32", [r, cols // 32])
-        self.add(name, "MXFP8", [sum(rows), cols], ("mx", srcs, rows, cols, own),
+        total_rows = sum(rows)
+        if self.dense_nvfp4 and allow_fp4 and total_rows % 128 == 0 and cols % 256 == 0:
+            amax = 0.0
+            for s, r in zip(srcs, rows):
+                wp, woff, _, _, _ = self.ck.t[s]
+                for r0 in range(0, r, ROWS_PER_JOB):
+                    r1 = min(r, r0 + ROWS_PER_JOB)
+                    u = np.frombuffer(_pread(wp, woff + r0 * cols * 2, (r1 - r0) * cols * 2), "<u2")
+                    v = np.abs((u.astype(np.uint32) << 16).view(np.float32)).max()
+                    if v > amax:
+                        amax = float(v)
+            gs = np.float32(amax) / np.float32(6.0 * 448.0) if amax > 0 else np.float32(1.0)
+            self.add(name + ".scale", "F32", [1], lambda g0=gs: np.array([g0], "<f4").tobytes(), "nvfp4_scale")
+            self.add(name, "NVFP4_PLANES", [total_rows, cols], ("fp4", srcs, rows, cols, float(gs)), "nvfp4_planes")
+            return
+        if not own:
+            if not all((s.replace(".weight", ".qscale_weight") in self.ck.t) for s in srcs):
+                own = True
+            else:
+                for s, r in zip(srcs, rows):
+                    self.ck.need(s.replace(".weight", ".qscale_weight"), "F32", [r, cols // 32])
+        self.add(name, "MXFP8", [total_rows, cols], ("mx", srcs, rows, cols, own),
                  "mxfp8_own" if own else "mxfp8_release")
 
     def sdsa(self, b, p, H, q_rows, g):
@@ -327,12 +367,18 @@ class Plan:
         if wide:
             self.port(b + "ffn", p + "ffn_connection")
             self.f32(b + "moe_read", p + "shortcut_moe_reader.read_logit", [3])
-        self.f32(b + "moe_norm", p + "shortcut_moe_pre_norm.weight", [H])
+        if wide or (p + "shortcut_moe_pre_norm.weight") in self.ck.t:
+            self.f32(b + "moe_norm", p + "shortcut_moe_pre_norm.weight", [H])
         self.bf16(b + "moe_router", p + "gate.weight", [g.n_expert, H])
         self.f32(b + "moe_router_bias", p + "router_biases", [g.n_expert])
-        self.bf16(b + "moe_lat_down", p + "routed_expert_down_proj.weight", [g.latent, H])
-        self.f32(b + "moe_lat_norm", p + "routed_expert_norm.weight", [g.latent])
-        self.bf16(b + "moe_lat_up", p + "routed_expert_up_proj.weight", [H, g.latent])
+        if self.dense_nvfp4:
+            self.mx(b + "moe_lat_down", [p + "routed_expert_down_proj.weight"], [g.latent], H, own=True)
+            self.f32(b + "moe_lat_norm", p + "routed_expert_norm.weight", [g.latent])
+            self.mx(b + "moe_lat_up", [p + "routed_expert_up_proj.weight"], [H], g.latent, own=True)
+        else:
+            self.bf16(b + "moe_lat_down", p + "routed_expert_down_proj.weight", [g.latent, H])
+            self.f32(b + "moe_lat_norm", p + "routed_expert_norm.weight", [g.latent])
+            self.bf16(b + "moe_lat_up", p + "routed_expert_up_proj.weight", [H, g.latent])
         self.mx(b + "shexp_up", [p + "shared_experts.w1.weight"], [g.ff_exp], H)
         self.mx(b + "shexp_down", [p + "shared_experts.w2.weight"], [H], g.ff_exp)
 
@@ -361,7 +407,25 @@ class Plan:
     @staticmethod
     def type_bytes(type_name, shape):
         n = int(np.prod(shape))
-        return {"F32": 4 * n, "BF16": 2 * n, "MXFP8": n // 128 * 132}[type_name]
+        return {"F32": 4 * n, "BF16": 2 * n, "NVFP4_PLANES": n // 64 * 36, "MXFP8": n // 128 * 132}[type_name]
+
+    def fp4_chunks(self, spec):
+        _, srcs, rows, cols, gs_f = spec
+        gs = np.float32(gs_f)
+        scales = []
+        for s, r in zip(srcs, rows):
+            wp, woff, _, _, _ = self.ck.t[s]
+            for r0 in range(0, r, ROWS_PER_JOB):
+                r1 = min(r, r0 + ROWS_PER_JOB)
+                u = np.frombuffer(_pread(wp, woff + r0 * cols * 2, (r1 - r0) * cols * 2), "<u2").reshape(r1 - r0, cols)
+                res = fp4q_cuda.rows_bf16(u, r1 - r0, cols, gs)
+                if res is None:
+                    x = (u.astype(np.uint32) << 16).view(np.float32)
+                    res = fp4q_rows(x, gs)
+                codes, sc = res
+                scales.append(sc)
+                yield codes.tobytes()
+        yield nvfp4_scale_tiles(np.concatenate(scales, axis=0)).tobytes()
 
     def mx_jobs(self, spec):
         _, srcs, rows, cols, own = spec
@@ -541,6 +605,7 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool) -> dict:
         A + "gdp.value_length": g.gdp_v,
         A + "gdp.householder_count": g.gdp_n,
         A + "gdp.conv_kernel": g.gdp_conv,
+        **({A + "gdp.decay_lower_bound": C.f32(g.decay_lower_bound)} if g.decay_lower_bound is not None else {}),
         A + "residual.stream_count": int(wr["num_residuals"]),
         A + "residual.max_forget": C.f32(wr["retention"]["max_forget"]),
         A + "expert_count": g.n_expert,
@@ -549,6 +614,7 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool) -> dict:
         A + "expert_feed_forward_length": g.ff_exp,
         A + "expert_latent_length": g.latent,
         A + "expert_weights_scale": C.f32(moe["routed_scale"]),
+        A + "router_bias_space": g.router_bias_space,
         A + "expert_layer_count": len(g.moe),
         A + "activation_clamp": C.f32(prm["squared_relu_tanh_clamp_scale"]),
         A + "nextn_predict_layers": int(g.mtp.get("n_layers", 0)) if g.mtp else 0,
@@ -581,12 +647,14 @@ def build(a, Job, fingerprint, die) -> None:
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
     vision = not a.no_vision
+    dense_nvfp4 = bool(getattr(a, "dense_nvfp4", False))
+    overlay_dir = getattr(a, "overlay_dir", None)
     try:
-        ck = Checkpoint(a.checkpoint)
+        ck = Checkpoint(a.checkpoint, overlay_dir=overlay_dir)
         g = Geometry(ck.params)
-        plan = Plan(ck, g, vision)
+        plan = Plan(ck, g, vision, dense_nvfp4=dense_nvfp4)
         experts = Experts(ck, g)
-        name = a.name or "Mistral-5-Nano-Preview MXFP4"
+        name = a.name or ("Mistral-5-Flash-Preview NVFP4" if len(g.pattern) > 60 else "Mistral-5-Nano-Preview MXFP4")
         kv = model_kv(ck, g, name, vision)
     except S.ConvertError as e:
         die(str(e))
@@ -612,12 +680,15 @@ def build(a, Job, fingerprint, die) -> None:
             for name_, type_name, shape, fn, how in plan.items:
                 nbytes = Plan.type_bytes(type_name, shape)
                 if isinstance(fn, tuple):
-                    def mx_chunks(spec=fn):
-                        for blob in S.bounded_imap(pool, _job, plan.mx_jobs(spec), 8):
-                            if isinstance(blob, str):
-                                raise S.ConvertError(f"{name_}: {blob}")
-                            yield blob
-                    parts.append(Stream(nbytes, mx_chunks()))
+                    if fn[0] == "fp4":
+                        parts.append(Stream(nbytes, plan.fp4_chunks(fn)))
+                    else:
+                        def mx_chunks(spec=fn):
+                            for blob in S.bounded_imap(pool, _job, plan.mx_jobs(spec), 8):
+                                if isinstance(blob, str):
+                                    raise S.ConvertError(f"{name_}: {blob}")
+                                yield blob
+                        parts.append(Stream(nbytes, mx_chunks()))
                 else:
                     data = fn()
                     if len(data) != nbytes:

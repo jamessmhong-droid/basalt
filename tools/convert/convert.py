@@ -605,6 +605,8 @@ def main():
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
     ap.add_argument("--no-vision", action="store_true")
+    ap.add_argument("--dense-nvfp4", action="store_true", help="mistral5: quantize 2D dense projections to NVFP4_PLANES (keep output head MXFP8)")
+    ap.add_argument("--overlay-dir", default=None, help="mistral5: directory of overlay safetensors overriding matching tensor names")
     ap.add_argument("--expert-stats", metavar="STATS.npz",
                     help="round each routed expert to NVFP4 against its inputs' statistics (tools/convert/"
                          "qwen4_expert_stats.py; see checkpoint.expert_stats): mean squares weigh each column's error, "

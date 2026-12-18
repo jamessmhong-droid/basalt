@@ -33,9 +33,11 @@ constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
+constexpr int kTypeNvfp4Planes = 45;
 constexpr int kTypeMxfp8 = 46;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
+uint64_t nvfp4p_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 64) * 36; }
 
 }  // namespace
 
@@ -63,6 +65,8 @@ bool Mistral5Model::init_shared(std::string& err) {
         err = "out of device memory for shared forward scratch";
         return false;
     }
+    if (shared_w_->wg_ws.tickets && shared_w_->wg_ws.tickets_n > 0)
+        cudaMemset(shared_w_->wg_ws.tickets, 0, shared_w_->wg_ws.tickets_n * sizeof(int32_t));
     bool ok = true;
     bt_logits_ = (float*) core::device_take(shared_bufs_, (size_t) kRows * g.n_vocab * sizeof(float), ok);
     if (!ok || !bt_logits_) {
@@ -114,9 +118,21 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
 bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
                         std::string& err) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
-        err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+    if (!t) {
+        err = name + " is missing";
         return false;
+    }
+    const bool is_mx8 = (t->type == kTypeMxfp8 && K % 128 == 0 && rows % 16 == 0 && t->bytes == mx8_bytes(rows, K));
+    const bool is_fp4 = (t->type == kTypeNvfp4Planes && K % 256 == 0 && rows % 128 == 0 && t->bytes == nvfp4p_bytes(rows, K));
+    const bool is_bf16 = (t->type == kTypeBF16 && t->bytes == (uint64_t) rows * (uint64_t) K * 2);
+    if (!is_mx8 && !is_fp4 && !is_bf16) {
+        err = name + " has unsupported type/shape (" + std::to_string(t->type) + ") for [" + std::to_string(rows) + "][" + std::to_string(K) + "]";
+        return false;
+    }
+    const float* sc = nullptr;
+    if (is_fp4) {
+        sc = small(name + ".scale", 1, reads, file, err);
+        if (!sc) return false;
     }
     void* p = device_buf(t->bytes);
     if (!p) {
@@ -130,7 +146,7 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
     it.dev = p;
     it.device = device_;
     reads.add(it);
-    m = {static_cast<const uint8_t*>(p), rows, K};
+    m = {static_cast<const uint8_t*>(p), rows, K, t->type, sc};
     weight_bytes_ += t->bytes;
     return true;
 }
@@ -184,11 +200,17 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, 
     w.layer = layer;
     const TensorRef* up = pack_.find(b + "shexp_up");
     const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
-    return (w.norm = small(b + "moe_norm", (uint64_t) E, reads, file, err)) &&
-           (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
+    if (pack_.find(b + "moe_norm")) {
+        w.norm = small(b + "moe_norm", (uint64_t) E, reads, file, err);
+        if (!w.norm) return false;
+    } else if (b != "mtp.") {
+        err = b + "moe_norm is missing";
+        return false;
+    }
+    return (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
            (w.lat_norm = small(b + "moe_lat_norm", (uint64_t) LT, reads, file, err)) &&
            bf16(b + "moe_router", g.n_expert, E, reads, file, w.router, err) &&
-           bf16(b + "moe_lat_down", LT, E, reads, file, w.lat_down, err) && bf16(b + "moe_lat_up", E, LT, reads, file, w.lat_up, err) &&
+           mx8(b + "moe_lat_down", LT, E, reads, file, w.lat_down, err) && mx8(b + "moe_lat_up", E, LT, reads, file, w.lat_up, err) &&
            mx8(b + "shexp_up", sf, E, reads, file, w.sh_up, err) && mx8(b + "shexp_down", E, sf, reads, file, w.sh_down, err);
 }
 

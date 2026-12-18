@@ -21,10 +21,12 @@ constexpr int64_t kDefaultContext = 32768;
 /// MTP drafts after an anchor at most (the pack's depth caps it).
 constexpr int kMaxDrafts = 3;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card.
+/// A dense quantized matrix [rows][K] on the card: MXFP8 (46), NVFP4_PLANES (45, with device F32 scale), or BF16 (30).
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    int type = 46;
+    const float* scale = nullptr;
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
@@ -49,7 +51,8 @@ struct GdpWeights {
 struct MoeWeights {
     int layer = -1;   ///< the experts' layer (the tier's index)
     const float *read = nullptr, *norm = nullptr, *bias = nullptr, *lat_norm = nullptr;
-    Bf16 router, lat_down, lat_up;
+    Bf16 router;
+    Mx8 lat_down, lat_up;
     Mx8 sh_up, sh_down;
 };
 struct BlockWeights {

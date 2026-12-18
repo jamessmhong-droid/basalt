@@ -9,6 +9,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -84,7 +85,7 @@ uint64_t PromptPath::work_bytes(int rows) const {
     Work w;
     uint64_t sum = 0;
     work_layout(w, g, rows, m_.context(), nullptr, &sum);
-    sum += std::max(mmq::q8_bytes(R, wide), prefill::mxfp8::act_bytes(R, wide));
+    sum += std::max({mmq::q8_bytes(R, wide), prefill::mxfp8::act_bytes(R, wide), prefill::fp4_dense::act_bytes(R, wide)}) + (uint64_t) R * 4;
     sum += (uint64_t) (P + 2) * 4 + bk::moe_sort_scratch((int) P, g.n_expert) + (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4;
     sum += prefill::mxfp8::act_bytes(R, LT) + (uint64_t) (g.n_expert + 1) * 4;
     if (!in_region(w, P, F)) sum += prefill::mxfp8::act_bytes(P, F) + (uint64_t) P * F * 4;
@@ -99,7 +100,8 @@ bool PromptPath::alloc_all(std::string& err) {
     const int64_t wide = std::max<int64_t>({g.n_ff, F, (int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd});
     bool ok = work_layout(*w_, g, rows_, m_.context(), &bufs_, nullptr);
     const auto a = [&](size_t b) { return core::device_take(bufs_, b, ok); };
-    xq_ = a(std::max(mmq::q8_bytes(R, wide), prefill::mxfp8::act_bytes(R, wide)));
+    xq_ = a(std::max({mmq::q8_bytes(R, wide), prefill::mxfp8::act_bytes(R, wide), prefill::fp4_dense::act_bytes(R, wide)}));
+    fp4_gs_ = (float*) a((size_t) R * 4);
     iota_ = (int32_t*) a((size_t) P * 4);
     bounds1_ = (int32_t*) a(8);
     sort_scr_ = a(bk::moe_sort_scratch((int) P, g.n_expert));
@@ -136,6 +138,8 @@ void PromptPath::free_all() {
     if (staging_) cudaFree(staging_);
     staging_ = nullptr;
     stage_n_ = 0;
+    stage_tile_ = 0;
+    tiles_.clear();
     *w_ = Work{};
 }
 
@@ -164,19 +168,20 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         }
         return most;
     };
-    // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
+    // the room: the buffers, and staging of experts off the card (whole-layer if <= 3 GiB, else tiled 64-expert ping-pong)
     uint64_t own = work_bytes(rows_) + kMargin;
     int most = most_off();
+    int tile = (most > 64 && 2 * (uint64_t) most * slot > (3ull << 30)) ? 64 : 0;
     for (int round = 0;; ++round) {
-        const uint64_t need = own + 2 * (uint64_t) most * slot;   // above the tier's floor
+        const int stage_cnt = tile > 0 ? tile : most;
+        const uint64_t need = own + 2 * (uint64_t) stage_cnt * slot;   // above the tier's floor
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
         const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
-        basalt::log::info("basalt mistral5", "prompt path: %d rows want %llu MiB (buffers %llu, staging %d experts) of %llu MiB free above the floor",
-                          rows_, (unsigned long long) (need >> 20), (unsigned long long) (own >> 20), most,
-                          (unsigned long long) (avail >> 20));
+        basalt::log::info("basalt mistral5", "prompt path: %d rows want %llu MiB (buffers %llu, staging %d experts%s) of %llu MiB free above the floor",
+                          rows_, (unsigned long long) (need >> 20), (unsigned long long) (own >> 20), stage_cnt,
+                          tile > 0 ? " tiled" : "", (unsigned long long) (avail >> 20));
         if (avail >= need) break;
-        // lending takes slots from every layer, so the staging grows by about two slots for each one a layer gives up
         const uint64_t short_b = need - avail, ask = need + short_b / 4 + 2 * short_b / (uint64_t) NL;
         const bool lent = round < 8 && tier->partial_lend() && (tier->lend(ask) || tier->lend(need));
         if (!lent && rows_ > kMinChunk) {   // narrower buffers: more chunks, each with the same copies
@@ -184,6 +189,16 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                               (unsigned long long) (short_b >> 20));
             own = work_bytes(rows_) + kMargin;
+            round = -1;
+            continue;
+        }
+        if (!lent && tile == 0 && most > 64) {
+            tile = 64;
+            round = -1;
+            continue;
+        }
+        if (!lent && tile > 32) {
+            tile = 32;
             round = -1;
             continue;
         }
@@ -201,9 +216,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     if (!alloc_all(err)) return false;
-    stage_n_ = most;
-    if (most > 0) {
-        const size_t bytes = 2 * (size_t) most * slot + 4096;   // zeroed past the last blob: the products read past it
+    stage_tile_ = tile;
+    stage_n_ = tile > 0 ? tile : most;
+    if (stage_n_ > 0) {
+        const size_t bytes = 2 * (size_t) stage_n_ * slot + 4096;   // zeroed past the last blob: the products read past it
         if (cudaMalloc((void**) &staging_, bytes) != cudaSuccess || cudaMemset(staging_, 0, bytes) != cudaSuccess) {
             cudaGetLastError();
             staging_ = nullptr;
@@ -214,28 +230,53 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
     }
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
-    ram_.assign((size_t) NL, {});
-    std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
-    for (int l = 0; l < NL; ++l) {
-        int k = 0;
-        for (int e = 0; e < NE; ++e) {
-            const core::ExpertTier::Source src = tier->locate(l, e);
-            const uint8_t* dev = src.dev;
-            if (!dev) {
-                dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
-                const uint8_t* from = src.peer ? src.peer : tier->host_blob(l, e);
-                ram_[(size_t) l].push_back({k++, from, m_.pack().experts[(size_t) l].blob_bytes});
+    if (stage_tile_ > 0) {
+        const int nt = (NE + stage_tile_ - 1) / stage_tile_;
+        tiles_.assign((size_t) NL, std::vector<Tile>((size_t) nt));
+        for (int l = 0; l < NL; ++l) {
+            const size_t bb = m_.pack().experts[(size_t) l].blob_bytes;
+            for (int t = 0; t < nt; ++t) {
+                const int e0 = t * stage_tile_, n = std::min(stage_tile_, NE - e0);
+                Tile& tl = tiles_[(size_t) l][(size_t) t];
+                tl.dev_up.assign((size_t) n, nullptr);
+                tl.slot_of.assign((size_t) n, -1);
+                int k = 0;
+                for (int j = 0; j < n; ++j) {
+                    const core::ExpertTier::Source src = tier->locate(l, e0 + j);
+                    if (src.dev) {
+                        tl.dev_up[(size_t) j] = src.dev;
+                    } else {
+                        const uint8_t* from = src.peer ? src.peer : tier->host_blob(l, e0 + j);
+                        tl.slot_of[(size_t) j] = k;
+                        tl.copies.push_back({k++, from, bb});
+                    }
+                }
             }
-            up[(size_t) l * NE + e] = dev;
-            dn[(size_t) l * NE + e] = dev + L.down_off;
         }
-    }
-    cudaMemcpyAsync((void*) up_ptrs_, up.data(), up.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync((void*) dn_ptrs_, dn.data(), dn.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
-    if (cudaStreamSynchronize(st) != cudaSuccess) {
-        free_all();
-        err = "cannot write the prompt's expert tables";
-        return false;
+    } else {
+        ram_.assign((size_t) NL, {});
+        std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
+        for (int l = 0; l < NL; ++l) {
+            int k = 0;
+            for (int e = 0; e < NE; ++e) {
+                const core::ExpertTier::Source src = tier->locate(l, e);
+                const uint8_t* dev = src.dev;
+                if (!dev) {
+                    dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
+                    const uint8_t* from = src.peer ? src.peer : tier->host_blob(l, e);
+                    ram_[(size_t) l].push_back({k++, from, m_.pack().experts[(size_t) l].blob_bytes});
+                }
+                up[(size_t) l * NE + e] = dev;
+                dn[(size_t) l * NE + e] = dev + L.down_off;
+            }
+        }
+        cudaMemcpyAsync((void*) up_ptrs_, up.data(), up.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync((void*) dn_ptrs_, dn.data(), dn.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
+        if (cudaStreamSynchronize(st) != cudaSuccess) {
+            free_all();
+            err = "cannot write the prompt's expert tables";
+            return false;
+        }
     }
     began_ = true;
     return true;
@@ -274,14 +315,31 @@ void PromptPath::issue(int l) {
     cudaEventRecord(copied_[b], copy_);
 }
 
+void PromptPath::issue_tile(int l, int t, int bank) {
+    const uint64_t slot = m_.stage_slot();
+    cudaStreamWaitEvent(copy_, done_[bank], 0);
+    for (const Staged& x : tiles_[(size_t) l][(size_t) t].copies)
+        cudaMemcpyAsync(staging_ + ((size_t) bank * stage_n_ + x.k) * slot, x.host, x.bytes, cudaMemcpyDefault, copy_);
+    cudaEventRecord(copied_[bank], copy_);
+}
+
 void PromptPath::start(cudaStream_t st) {
-    if (!staging_) return;
+    if (!staging_ || stage_tile_ > 0) return;
     cudaEventRecord(done_[0], st);   // the chunk before's last reads of the staging come first
     cudaEventRecord(done_[1], st);
     for (int l = 0; l < std::min(2, m_.geo().n_moe); ++l) issue(l);
 }
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
+    if (m.type == 30) {   // BF16
+        bf16(reinterpret_cast<const uint16_t*>(m.w), m.rows, m.K, x, rows, y, m.rows, st);
+        return;
+    }
+    if (m.type == 45) {   // NVFP4_PLANES on Blackwell FP4 tensor cores
+        prefill::fp4_dense::quantize(x, rows, m.K, m.K, xq_, fp4_gs_, st);
+        prefill::fp4_dense::product(m.w, m.scale, m.rows, m.K, xq_, fp4_gs_, rows, y, m.rows, false, st);
+        return;
+    }
     if (loaded_.insert({kTypeMxfp8, m.rows}).second) mmq::load(kTypeMxfp8, m.rows);
     const int32_t b[2] = {0, rows};
     cudaMemcpyAsync(bounds1_, b, 8, cudaMemcpyHostToDevice, st);   // pageable: copied before the call returns
@@ -321,8 +379,68 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, k = g.n_used, LT = g.n_latent, F = g.n_ff_exp, P = rows * k;
     bk::moe_sort(ids, rows, k, NE, sort_scr_, bounds_, tok_, dst_, exp_, st);
-    prefill::mxfp8::plan_blocks(bounds_, NE, blk_, st);
     prefill::mxfp8::quantize_tokens(lat, rows, LT, LT, xq_lat_, st);
+    if (stage_tile_ > 0) {
+        const int nt = (int) tiles_[(size_t) l].size();
+        const uint64_t slot = m_.stage_slot();
+        bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, LT, F);
+        bk::native_expert_gateless(L, g.clamp);
+        cudaEventRecord(done_[0], st);
+        cudaEventRecord(done_[1], st);
+        for (int t = 0; t < std::min(2, nt); ++t) issue_tile(l, t, t & 1);
+        for (int t = 0; t < nt; ++t) {
+            const int e0 = t * stage_tile_, n = std::min(stage_tile_, NE - e0), b = t & 1;
+            const Tile& tl = tiles_[(size_t) l][(size_t) t];
+            prefill::mxfp8::BlobTable ut, dt;
+            ut.n = dt.n = n;
+            for (int j = 0; j < n; ++j) {
+                const uint8_t* p = tl.dev_up[(size_t) j]
+                    ? tl.dev_up[(size_t) j]
+                    : staging_ + ((size_t) b * stage_n_ + tl.slot_of[(size_t) j]) * slot;
+                ut.blob[j] = p;
+                dt.blob[j] = p + L.down_off;
+            }
+            unsigned long long* uptr = reinterpret_cast<unsigned long long*>(const_cast<void**>(up_ptrs_)) + (size_t) b * stage_tile_;
+            unsigned long long* dptr = reinterpret_cast<unsigned long long*>(const_cast<void**>(dn_ptrs_)) + (size_t) b * stage_tile_;
+            cudaStreamWaitEvent(st, copied_[b], 0);
+            prefill::mxfp8::write_table(ut, uptr, st);
+            prefill::mxfp8::write_table(dt, dptr, st);
+            prefill::mxfp8::plan_blocks(bounds_ + e0, n, blk_, st);
+            const int64_t blks = prefill::mxfp8::max_blocks(P, n);
+            prefill::mxfp8::Product up;
+            up.blobs = uptr;
+            up.w_rows = F;
+            up.w_cols = LT;
+            up.n = n;
+            up.act = xq_lat_;
+            up.act_rows = rows;
+            up.bounds = bounds_ + e0;
+            up.blk_off = blk_;
+            up.blocks = blks;
+            up.ids = tok_;
+            up.dst = h_;
+            up.ld_dst = F;
+            up.w_mxfp4 = true;
+            prefill::mxfp8::run(up, st);
+            relu2_range(h_, F, bounds_ + e0, bounds_ + e0 + n, g.clamp, st);
+            prefill::mxfp8::quantize_range(h_, F, F, xq_h_, P, bounds_ + e0, bounds_ + e0 + n, P, st);
+            prefill::mxfp8::Product dn = up;
+            dn.blobs = dptr;
+            dn.w_rows = LT;
+            dn.w_cols = F;
+            dn.act = xq_h_;
+            dn.act_rows = P;
+            dn.ids = nullptr;
+            dn.dst_ids = dst_;
+            dn.dst = out;
+            dn.ld_dst = LT;
+            prefill::mxfp8::run(dn, st);
+            cudaEventRecord(done_[b], st);
+            if (t + 2 < nt) issue_tile(l, t + 2, b);
+        }
+        return;
+    }
+    prefill::mxfp8::plan_blocks(bounds_, NE, blk_, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
     prefill::mxfp8::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
     up.blobs = reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE);

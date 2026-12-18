@@ -50,13 +50,13 @@ void Session::draft_chain(int n) {
         embed_rows(m_.embedding(), tok, 1, E, w.xa, stream_);
         mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
         mx8(w, mt.eh, ds_.cat, 1, ds_.x);
-        bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
+        if (mt.moe.norm) bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, m_.context(), w.upd);
         add(ds_.x, w.upd, ds_.res, E, stream_);
         bk::rms_norm_rows(ds_.res, mt.ffn_norm, 1, E, eps, w.xf, stream_);
         shared_expert(w, mt.moe, w.xf, 1, w.upd);
-        moe(w, mt.moe, w.xr, 1, true, w.routed);
+        moe(w, mt.moe, mt.moe.norm ? w.xr : w.xf, 1, true, w.routed);
         add(w.routed, w.upd, w.upd, E, stream_);
         add(w.upd, ds_.res, w.upd, E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, 1, E, eps, w.hn, stream_);
@@ -86,14 +86,32 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         auto it = ds_.graphs.find(n);
         if (it != ds_.graphs.end()) {
             if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-        } else if (ds_.direct.insert(n).second) {
+        } else if (ds_.direct.insert(n).second || ds_.graphless.count(n)) {
             draft_chain(n);
         } else {
-            core::CapturedGraph gr;
-            if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            draft_chain(n);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            ds_.graphs.emplace(n, std::move(gr));
+            size_t free_b = 0, tot_b = 0;
+            cudaMemGetInfo(&free_b, &tot_b);
+            if (free_b < (160ull << 20)) {
+                ds_.graphless.insert(n);
+                draft_chain(n);
+            } else {
+                core::CapturedGraph gr;
+                if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+                draft_chain(n);
+                if (!gr.end(stream_, err)) {
+                    if (gr.status() == cudaErrorMemoryAllocation) {
+                        (void) cudaGetLastError();
+                        err.clear();
+                        ds_.graphless.insert(n);
+                        draft_chain(n);
+                    } else {
+                        return {model::Status::Error, "mistral5: the drafter: " + err};
+                    }
+                } else {
+                    if (!gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+                    ds_.graphs.emplace(n, std::move(gr));
+                }
+            }
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};

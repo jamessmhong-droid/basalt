@@ -79,7 +79,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int left = r.n_tokens - t0;
-        int n = left > chunk_from() ? std::min(PromptPath::kMaxChunk, left) : std::min(kRows, left);
+        int n = left > chunk_from() ? std::min(PromptPath::kMaxChunk, left) : std::min(slot_rows(g_), left);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         const bool ok = n > kRows ? chunk(r.tokens + t0, nullptr, n, at, err) : forward(r.tokens + t0, n, at, 0, nullptr, err);
         if (!ok) return {model::Status::Error, "mistral5: " + err};
@@ -174,7 +174,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     const int E = g_.n_embd;
     for (int t0 = 0; t0 < n_rows;) {
         const int left = n_rows - t0;
-        int n = left > chunk_from() ? std::min(PromptPath::kMaxChunk, left) : std::min(kRows, left);
+        int n = left > chunk_from() ? std::min(PromptPath::kMaxChunk, left) : std::min(slot_rows(g_), left);
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         bool ok;
         if (n > kRows) {

@@ -80,6 +80,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.gdp.heads = (int) num("gdp.head_count");
     g.gdp.n = (int) num("gdp.householder_count");
     g.gdp.conv = (int) num("gdp.conv_kernel");
+    g.gdp.decay_min = (float) opt("gdp.decay_lower_bound", 0.0);
     const int gk = (int) num("gdp.key_length"), gv = (int) num("gdp.value_length");
     const int streams = (int) num("residual.stream_count");
     g.max_forget = (float) num("residual.max_forget");
@@ -89,6 +90,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.n_latent = (int) num("expert_latent_length");
     g.routed_scale = (float) num("expert_weights_scale");
     g.clamp = (float) num("activation_clamp");
+    if (const Json* rb = kv->get("mistral5.router_bias_space"); rb && rb->is_string()) g.bias_on_logits = (rb->s == "logit");
     g.mtp_layers = (int) opt("nextn_predict_layers", 0);
     g.mtp_depth = (int) opt("nextn_depth", 0);
     if (kv->get("mistral5.vision.block_count")) {
@@ -113,8 +115,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!parse_pattern(g.pattern, g.blocks, n_moe, err)) return false;
     g.n_moe = n_moe;
     if (g.n_embd % 256 || g.n_vocab <= 0 || g.n_ff % 256 || streams != kStreams || gk != kGdpK || gv != kGdpV ||
-        g.gdp.n < 1 || g.gdp.n > kGdpMaxN || g.head_dim != kSdsaHeadDim || g.n_head > kSdsaMaxHeads ||
-        g.idx_dim != kIdxDim || g.idx_heads > kIdxMaxHeads || g.n_expert > 512 || g.n_used > 16 || g.n_latent % 256 ||
+        g.gdp.n < 1 || g.gdp.n > kGdpMaxN || g.head_dim != kSdsaHeadDim || g.n_head <= 0 || g.n_head > 64 ||
+        g.idx_dim != kIdxDim || (g.idx_heads != 4 && g.idx_heads != 8) || g.n_expert > 512 || g.n_used > 16 || g.n_latent % 256 ||
         g.n_ff_exp % 256 || g.top_k <= 0 || g.top_k % 128) {
         err = path + ": a Mistral 5 geometry this engine does not run";
         return false;

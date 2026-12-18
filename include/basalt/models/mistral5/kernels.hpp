@@ -43,6 +43,7 @@ void write_streams(float* streams, const float* update, const float* write, cons
 
 /// y = relu(cap tanh(x / cap))^2 over n values (the squared ReLU of the dense MLP and the shared expert).
 void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
+void relu2_range(float* x, int64_t cols, const int32_t* first, const int32_t* end, float cap, void* stream);
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
@@ -78,6 +79,7 @@ void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* ta
 struct GdpShape {
     int heads = 24, n = 3;    ///< heads, Householder steps a token
     int conv = 4;             ///< the causal convolution's taps
+    float decay_min = 0.0f;   ///< < 0: lower clamp on log_decay (Flash: -20.0)
     int q_cols() const { return heads * kGdpK; }
     int k_cols() const { return heads * n * kGdpK; }
     int v_cols() const { return heads * n * kGdpV; }

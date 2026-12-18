@@ -70,18 +70,39 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
-            } else if (direct_.insert(key).second) {   // a shape's first window runs direct
+            } else if (direct_.insert(key).second || graphless_.count(key)) {   // first window or low-VRAM fallback runs direct
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                 body(w_, rows, head, keys, true);
             } else {
-                core::CapturedGraph gr;
-                ok = gr.begin(stream_, err);
-                if (ok) {
+                size_t free_b = 0, tot_b = 0;
+                cudaMemGetInfo(&free_b, &tot_b);
+                if (free_b < (160ull << 20)) {
+                    graphless_.insert(key);
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                     body(w_, rows, head, keys, true);
-                    ok = gr.end(stream_, err) && gr.launch(stream_, err);
+                } else {
+                    core::CapturedGraph gr;
+                    ok = gr.begin(stream_, err);
+                    if (ok) {
+                        embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                        body(w_, rows, head, keys, true);
+                        if (!gr.end(stream_, err)) {
+                            if (gr.status() == cudaErrorMemoryAllocation) {
+                                (void) cudaGetLastError();
+                                err.clear();
+                                graphless_.insert(key);
+                                embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+                                body(w_, rows, head, keys, true);
+                                ok = true;
+                            } else {
+                                ok = false;
+                            }
+                        } else {
+                            ok = gr.launch(stream_, err);
+                            if (ok) graphs_.emplace(key, std::move(gr));
+                        }
+                    }
                 }
-                if (ok) graphs_.emplace(key, std::move(gr));
             }
         }
     } catch (const std::exception& e) {
@@ -100,6 +121,21 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
 void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize) {
     if (rows > kRows) {   // a prompt chunk: the tensor cores
         prompt_->mx8(m, x, rows, y, stream_);
+        return;
+    }
+    if (m.type == 30) {   // BF16
+        bf16(reinterpret_cast<const uint16_t*>(m.w), m.rows, m.K, x, rows, y, m.rows);
+        return;
+    }
+    if (m.type == 45) {   // NVFP4_PLANES
+        Work& sw = m_.work();
+        bk::wgemm::pack(x, m.K, m.K, rows, sw.wg_act, stream_);
+        bk::wgemm::Call c;
+        c.fmt = bk::wgemm::Format::Nvfp4;
+        c.K = m.K;
+        c.n = 1;
+        c.m[0] = {m.w, m.rows, m.scale, y, m.rows};
+        bk::wgemm::gemm(c, sw.wg_act, rows, sw.wg_ws, stream_);
         return;
     }
     if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
@@ -127,9 +163,9 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window) {
         for (const BSeg& sg : bsegs_) {
             Session* ss = sg.s;
             const int r0 = sg.row0, rn = sg.rows;
-            float* ab = ss->rec_ab_ + (size_t) b.state * kRows * abw;
-            float* in = ss->rec_in_ + (size_t) b.state * kRows * cc;
-            float* conv = ss->rec_conv_ + (size_t) b.state * kRows * cc;
+            float* ab = ss->rec_ab_ + (size_t) b.state * slot_rows(g_) * abw;
+            float* in = ss->rec_in_ + (size_t) b.state * slot_rows(g_) * cc;
+            float* conv = ss->rec_conv_ + (size_t) b.state * slot_rows(g_) * cc;
             float* st = ss->gs_ + (size_t) b.state * sf;
             float* cst = ss->gconv_ + (size_t) b.state * (s.conv - 1) * cc;
             cudaMemcpyAsync(ab, w.ab + (size_t) r0 * abw, (size_t) rn * abw * 4, cudaMemcpyDeviceToDevice, stream_);
@@ -143,13 +179,13 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window) {
         mx8(w, b.gdp.out, w.gn, rows, w.upd);
         return;
     }
-    float* ab = window ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
+    float* ab = window ? rec_ab_ + (size_t) b.state * slot_rows(g_) * abw : w.ab;
     bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, abw);
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
-        float* in = rec_in_ + (size_t) b.state * kRows * cc;
-        float* conv = rec_conv_ + (size_t) b.state * kRows * cc;
+        float* in = rec_in_ + (size_t) b.state * slot_rows(g_) * cc;
+        float* conv = rec_conv_ + (size_t) b.state * slot_rows(g_) * cc;
         cudaMemcpy2DAsync(in, (size_t) cc * 4, w.proj, (size_t) P * 4, (size_t) cc * 4, (size_t) rows, cudaMemcpyDeviceToDevice, stream_);
         gdp_conv(in, cc, b.gdp.conv, cst, rows, s, conv, stream_);
         gdp_prep(conv, ab, abw, b.gdp.a_log, b.gdp.dt_bias, rows, s, stream_);   // the records keep the prepared rows
@@ -237,11 +273,12 @@ void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool 
 }
 
 void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
-    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
-    ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+    ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale,
+        ra.gate = g_.bias_on_logits ? bk::RouterGate::SigmoidLogitBias : bk::RouterGate::Sigmoid;
     bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
-    bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
+    mx8(w, mw.lat_down, x, rows, w.lat);
     if (rows > kRows) {   // a prompt chunk: every expert on the card or staged
         prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
     } else {
@@ -250,10 +287,10 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
 }
 
 void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out) {
-    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+    const int LT = g_.n_latent, k = g_.n_used;
     if (rows <= kRows && ring && m_.experts()->off_card()) m_.experts()->merge(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
-    bf16(mw.lat_up.w, E, LT, w.latn, rows, out, E);
+    mx8(w, mw.lat_up, w.latn, rows, out);
 }
 
 // A window's experts: the card's from the tier's table, those off it rung through the doorbell (merged by moe_finish).
